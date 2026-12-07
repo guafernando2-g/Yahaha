@@ -12,6 +12,7 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.system.Os;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -25,33 +26,30 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
-import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
 
 /**
  * Mod manager panel for the Octopath Traveler II launcher.
- * Injected by tools/patch_launcher.py: Launcher.onCreate calls ModMenu.install(this).
+ * Injected by patch_launcher.py: Launcher.onCreate calls ModMenu.install(this).
  *
- * Mods live in  /storage/emulated/0/OctopathMods/<ModName>/romfs/...  (+ optional mod.json)
- * State is written to  OctopathMods/.modstate.json  and the list of enabled romfs folders
- * (highest priority first) to  OctopathMods/active_mods.txt  for the native side to read.
+ * The game's own loader reads mods from  <game folder>/mods/<ModName>/...
+ * (game folder = /storage/emulated/0/Octopath Traveler II).
+ * ON  = mod folder lives in  <game folder>/mods/
+ * OFF = mod folder is moved to  <game folder>/mods_off/   (a rename, so it is instant)
  */
 public final class ModMenu {
 
     private static final String ENTRY_TAG = "rxnyzv_mods_entry";
-    private static final String ROOT_DIR = "OctopathMods";
+    private static final String DEFAULT_GAME_DIR = "Octopath Traveler II";
 
     private static final int C_BG = 0xFF0B0B0C;
     private static final int C_PANEL = 0xFF161617;
@@ -60,6 +58,8 @@ public final class ModMenu {
     private static final int C_TEXT = 0xFFEAE4D4;
     private static final int C_MUTED = 0xFF9C9686;
     private static final int C_ACCENT = 0xFFD9822B;
+
+    private static TextView statusView;
 
     private ModMenu() {
     }
@@ -304,11 +304,15 @@ public final class ModMenu {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         TextView path = new TextView(a);
-        path.setText(modsRoot().getAbsolutePath());
+        path.setText(modsDir().getAbsolutePath());
         path.setTextColor(C_MUTED);
         path.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        path.setPadding(0, dp(a, 6), 0, dp(a, 10));
+        path.setPadding(0, dp(a, 6), 0, dp(a, 4));
         root.addView(path);
+
+        statusView = text(a, "", 12, C_ACCENT, false);
+        statusView.setPadding(0, 0, 0, dp(a, 10));
+        root.addView(statusView);
 
         View line = new View(a);
         line.setBackgroundColor(C_LINE);
@@ -326,7 +330,7 @@ public final class ModMenu {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         TextView foot = new TextView(a);
-        foot.setText("Urutan paling atas = prioritas tertinggi. Daftar mod aktif ditulis ke active_mods.txt.");
+        foot.setText("ON = folder mod ada di mods/. OFF = dipindah ke mods_off/. Perubahan kebaca pas game dijalankan.");
         foot.setTextColor(C_MUTED);
         foot.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         root.addView(foot);
@@ -341,17 +345,20 @@ public final class ModMenu {
         reload(a, list, notice);
     }
 
+    private static void setStatus(String s) {
+        if (statusView != null) statusView.setText(s);
+    }
+
     private static void reload(final Activity a, final LinearLayout list, final LinearLayout notice) {
         new Thread(new Runnable() {
             @Override
             public void run() {
-                final File root = modsRoot();
                 final boolean access = hasAccess();
-                final List<Mod> mods = access ? scan(root) : new ArrayList<Mod>();
+                final List<Mod> mods = access ? scan() : new ArrayList<Mod>();
                 a.runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
-                        render(a, list, notice, root, access, mods);
+                        render(a, list, notice, access, mods);
                     }
                 });
             }
@@ -359,7 +366,7 @@ public final class ModMenu {
     }
 
     private static void render(final Activity a, final LinearLayout list, final LinearLayout notice,
-                               final File root, boolean access, final List<Mod> mods) {
+                               boolean access, final List<Mod> mods) {
         list.removeAllViews();
         notice.removeAllViews();
 
@@ -390,9 +397,9 @@ public final class ModMenu {
 
         if (mods.isEmpty()) {
             TextView empty = text(a,
-                    "Belum ada mod.\n\nTaruh folder mod di:\n" + root.getAbsolutePath()
-                            + "\n\nStruktur:\n  NamaMod/romfs/...  (isi sama persis kayak struktur RomFS game)\n"
-                            + "  NamaMod/mod.json   (opsional: name, author, version, description)",
+                    "Belum ada mod.\n\nTaruh folder mod di:\n" + modsDir().getAbsolutePath()
+                            + "\n\nContoh:\n  mods/NamaMod/romfs/...\n"
+                            + "  mods/NamaMod/mod.json   (opsional: name, author, version, description)",
                     14, C_MUTED, false);
             empty.setPadding(0, dp(a, 14), 0, 0);
             list.addView(empty);
@@ -406,12 +413,12 @@ public final class ModMenu {
         list.addView(summary);
 
         for (int i = 0; i < mods.size(); i++) {
-            list.addView(card(a, list, notice, root, mods, i));
+            list.addView(card(a, list, notice, mods, i));
         }
     }
 
     private static View card(final Activity a, final LinearLayout list, final LinearLayout notice,
-                             final File root, final List<Mod> mods, final int index) {
+                             final List<Mod> mods, final int index) {
         final Mod m = mods.get(index);
 
         LinearLayout card = new LinearLayout(a);
@@ -437,7 +444,9 @@ public final class ModMenu {
         if (m.hasRomfs) {
             info.addView(text(a, m.files + " file di romfs/", 12, C_MUTED, false));
         } else {
-            info.addView(text(a, "Folder romfs/ gak ada, mod ini gak bakal ngubah apa-apa", 12, C_ACCENT, false));
+            String warn = "Folder romfs/ gak ketemu di dalam mod ini";
+            if (m.hint.length() > 0) warn += "\nIsi folder: " + m.hint;
+            info.addView(text(a, warn, 12, C_ACCENT, false));
         }
         if (m.desc.length() > 0) {
             TextView desc = text(a, m.desc, 13, C_MUTED, false);
@@ -448,54 +457,25 @@ public final class ModMenu {
         }
         card.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        LinearLayout actions = new LinearLayout(a);
-        actions.setOrientation(LinearLayout.HORIZONTAL);
-        actions.setGravity(Gravity.CENTER_VERTICAL);
-
-        TextView up = button(a, "▲", false);
-        up.setEnabled(index > 0);
-        up.setAlpha(index > 0 ? 1f : 0.35f);
-        up.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View view) {
-                if (index > 0) {
-                    Collections.swap(mods, index, index - 1);
-                    saveState(root, mods);
-                    render(a, list, notice, root, true, mods);
-                }
-            }
-        });
-        TextView down = button(a, "▼", false);
-        down.setEnabled(index < mods.size() - 1);
-        down.setAlpha(index < mods.size() - 1 ? 1f : 0.35f);
-        down.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View view) {
-                if (index < mods.size() - 1) {
-                    Collections.swap(mods, index, index + 1);
-                    saveState(root, mods);
-                    render(a, list, notice, root, true, mods);
-                }
-            }
-        });
         TextView toggle = button(a, m.enabled ? "ON" : "OFF", m.enabled);
-        toggle.setMinWidth(dp(a, 64));
+        toggle.setMinWidth(dp(a, 72));
         toggle.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View view) {
-                m.enabled = !m.enabled;
-                saveState(root, mods);
-                render(a, list, notice, root, true, mods);
+                boolean want = !m.enabled;
+                if (setEnabled(m, want)) {
+                    setStatus(m.name + (want ? " diaktifkan." : " dimatikan.") + " Jalankan game buat nerapin.");
+                } else {
+                    setStatus("Gagal mindahin folder " + m.folder.getName()
+                            + " (nama sama sudah ada di tujuan, atau izin ditolak).");
+                }
+                render(a, list, notice, true, mods);
             }
         });
-
-        LinearLayout.LayoutParams al = new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams tl = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        al.leftMargin = dp(a, 8);
-        actions.addView(up, al);
-        actions.addView(down, al);
-        actions.addView(toggle, al);
-        card.addView(actions);
+        tl.leftMargin = dp(a, 8);
+        card.addView(toggle, tl);
 
         LinearLayout.LayoutParams cl = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -505,7 +485,7 @@ public final class ModMenu {
     }
 
     // ------------------------------------------------------------------
-    // Mod scanning + state
+    // Game folder + mod scanning
     // ------------------------------------------------------------------
 
     private static final class Mod {
@@ -514,13 +494,46 @@ public final class ModMenu {
         String author = "";
         String version = "";
         String desc = "";
+        String hint = "";
         int files;
         boolean hasRomfs;
         boolean enabled;
     }
 
-    private static File modsRoot() {
-        return new File(Environment.getExternalStorageDirectory(), ROOT_DIR);
+    private static String env(String key) {
+        try {
+            String v = Os.getenv(key);
+            return (v != null && v.length() > 0) ? v : null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** The folder the native game uses for config.txt, nx.log, mods/, ... */
+    private static File gameDir() {
+        File ext = Environment.getExternalStorageDirectory();
+        String name = env("NX_GAME_NAME");
+        File byName = new File(ext, name != null ? name : DEFAULT_GAME_DIR);
+        File byDefault = new File(ext, DEFAULT_GAME_DIR);
+        String internal = env("NX_INTERNAL_DIR");
+        File[] cands = internal != null
+                ? new File[]{new File(internal), byName, byDefault}
+                : new File[]{byName, byDefault};
+        for (File c : cands) {
+            if (new File(c, "nx.log").exists() || new File(c, "config.txt").exists()
+                    || new File(c, "mods").isDirectory()) {
+                return c;
+            }
+        }
+        return byName;
+    }
+
+    private static File modsDir() {
+        return new File(gameDir(), "mods");
+    }
+
+    private static File offDir() {
+        return new File(gameDir(), "mods_off");
     }
 
     private static boolean hasAccess() {
@@ -531,64 +544,87 @@ public final class ModMenu {
         }
     }
 
-    private static List<Mod> scan(File root) {
+    private static List<Mod> scan() {
         List<Mod> out = new ArrayList<Mod>();
         try {
-            if (!root.exists()) root.mkdirs();
-            File[] dirs = root.listFiles();
-            if (dirs == null) return out;
-
-            final List<String> order = new ArrayList<String>();
-            Set<String> enabled = new HashSet<String>();
-            try {
-                File sf = new File(root, ".modstate.json");
-                if (sf.isFile()) {
-                    JSONObject o = new JSONObject(readText(sf));
-                    JSONArray ord = o.optJSONArray("order");
-                    JSONArray en = o.optJSONArray("enabled");
-                    if (ord != null) for (int i = 0; i < ord.length(); i++) order.add(ord.optString(i));
-                    if (en != null) for (int i = 0; i < en.length(); i++) enabled.add(en.optString(i));
-                }
-            } catch (Throwable ignored) {
-            }
-
-            for (File f : dirs) {
-                if (!f.isDirectory() || f.getName().startsWith(".")) continue;
-                Mod m = new Mod();
-                m.folder = f;
-                m.name = f.getName();
-                File mj = new File(f, "mod.json");
-                if (mj.isFile()) {
-                    try {
-                        JSONObject o = new JSONObject(readText(mj));
-                        m.name = o.optString("name", m.name);
-                        m.author = o.optString("author", "");
-                        m.version = o.optString("version", "");
-                        m.desc = o.optString("description", "");
-                    } catch (Throwable ignored) {
-                    }
-                }
-                File romfs = new File(f, "romfs");
-                m.hasRomfs = romfs.isDirectory();
-                if (m.hasRomfs) m.files = countFiles(romfs);
-                m.enabled = enabled.contains(f.getName());
-                out.add(m);
-            }
-
+            File on = modsDir();
+            if (!on.exists()) on.mkdirs();
+            addMods(out, on, true);
+            addMods(out, offDir(), false);
             Collections.sort(out, new Comparator<Mod>() {
                 @Override
                 public int compare(Mod x, Mod y) {
-                    int ix = order.indexOf(x.folder.getName());
-                    int iy = order.indexOf(y.folder.getName());
-                    if (ix < 0) ix = Integer.MAX_VALUE;
-                    if (iy < 0) iy = Integer.MAX_VALUE;
-                    if (ix != iy) return ix < iy ? -1 : 1;
-                    return x.folder.getName().compareToIgnoreCase(y.folder.getName());
+                    return x.name.compareToIgnoreCase(y.name);
                 }
             });
         } catch (Throwable ignored) {
         }
         return out;
+    }
+
+    private static void addMods(List<Mod> out, File dir, boolean enabled) {
+        File[] kids = dir.listFiles();
+        if (kids == null) return;
+        for (File f : kids) {
+            if (f.isDirectory() && !f.getName().startsWith(".")) out.add(makeMod(f, enabled));
+        }
+    }
+
+    private static Mod makeMod(File f, boolean enabled) {
+        Mod m = new Mod();
+        m.folder = f;
+        m.enabled = enabled;
+        m.name = f.getName();
+        File mj = new File(f, "mod.json");
+        if (mj.isFile()) {
+            try {
+                JSONObject o = new JSONObject(readText(mj));
+                m.name = o.optString("name", m.name);
+                m.author = o.optString("author", "");
+                m.version = o.optString("version", "");
+                m.desc = o.optString("description", "");
+            } catch (Throwable ignored) {
+            }
+        }
+        File romfs = new File(f, "romfs");
+        m.hasRomfs = romfs.isDirectory();
+        if (m.hasRomfs) {
+            m.files = countFiles(romfs);
+        } else {
+            File[] kids = f.listFiles();
+            if (kids != null) {
+                StringBuilder sb = new StringBuilder();
+                int n = 0;
+                for (File k : kids) {
+                    if (n >= 4) {
+                        sb.append(", ...");
+                        break;
+                    }
+                    if (sb.length() > 0) sb.append(", ");
+                    sb.append(k.getName());
+                    n++;
+                }
+                m.hint = sb.toString();
+            }
+        }
+        return m;
+    }
+
+    /** Moves the mod folder between mods/ and mods_off/ (a rename on the same volume). */
+    private static boolean setEnabled(Mod m, boolean on) {
+        try {
+            File dir = on ? modsDir() : offDir();
+            dir.mkdirs();
+            File target = new File(dir, m.folder.getName());
+            if (target.exists()) return false;
+            if (m.folder.renameTo(target)) {
+                m.folder = target;
+                m.enabled = on;
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
     }
 
     private static int countFiles(File dir) {
@@ -607,29 +643,6 @@ public final class ModMenu {
         return n;
     }
 
-    private static void saveState(File root, List<Mod> mods) {
-        try {
-            JSONArray order = new JSONArray();
-            JSONArray en = new JSONArray();
-            StringBuilder active = new StringBuilder();
-            for (Mod m : mods) {
-                order.put(m.folder.getName());
-                if (m.enabled) {
-                    en.put(m.folder.getName());
-                    if (m.hasRomfs) {
-                        active.append(new File(m.folder, "romfs").getAbsolutePath()).append('\n');
-                    }
-                }
-            }
-            JSONObject o = new JSONObject();
-            o.put("order", order);
-            o.put("enabled", en);
-            writeText(new File(root, ".modstate.json"), o.toString(2));
-            writeText(new File(root, "active_mods.txt"), active.toString());
-        } catch (Throwable ignored) {
-        }
-    }
-
     private static String readText(File f) throws Exception {
         FileInputStream in = new FileInputStream(f);
         try {
@@ -640,15 +653,6 @@ public final class ModMenu {
             return new String(bo.toByteArray(), StandardCharsets.UTF_8);
         } finally {
             in.close();
-        }
-    }
-
-    private static void writeText(File f, String s) throws Exception {
-        FileOutputStream out = new FileOutputStream(f);
-        try {
-            out.write(s.getBytes(StandardCharsets.UTF_8));
-        } finally {
-            out.close();
         }
     }
 
