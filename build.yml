@@ -1,0 +1,117 @@
+name: Build Modded Launcher
+
+on:
+  workflow_dispatch:
+
+env:
+  APKTOOL_VERSION: "2.9.3"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Find original APK
+        run: |
+          APK=$(ls *.apk 2>/dev/null | head -n 1)
+          if [ -z "$APK" ]; then
+            echo "::error::Upload APK asli ke root repo (contoh: launcher.apk)"
+            exit 1
+          fi
+          echo "ORIG_APK=$APK" >> "$GITHUB_ENV"
+          echo "Original: $APK"
+
+      - name: Locate Android SDK tools
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BT=$(ls -d "$SDK"/build-tools/* | grep -v -i rc | sort -V | tail -n 1)
+          PL=""
+          for d in $(ls -d "$SDK"/platforms/android-* | sort -V -r); do
+            if [ -f "$d/android.jar" ]; then PL="$d"; break; fi
+          done
+          [ -d "$BT" ] || { echo "::error::build-tools not found in $SDK"; exit 1; }
+          [ -n "$PL" ] || { echo "::error::android.jar not found in $SDK/platforms"; exit 1; }
+          echo "BT=$BT" >> "$GITHUB_ENV"
+          echo "ANDROID_JAR=$PL/android.jar" >> "$GITHUB_ENV"
+          echo "build-tools: $BT"
+          echo "android.jar: $PL/android.jar"
+
+      - name: Download apktool
+        run: |
+          curl -fsSL -o apktool.jar \
+            "https://github.com/iBotPeaches/Apktool/releases/download/v${APKTOOL_VERSION}/apktool_${APKTOOL_VERSION}.jar"
+
+      - name: Compile ModMenu to dex
+        run: |
+          mkdir -p build/classes build/moddex
+          javac --release 17 -encoding UTF-8 -cp "$ANDROID_JAR" -d build/classes \
+            ModMenu.java IdLang.java
+          "$BT/d8" --lib "$ANDROID_JAR" --min-api 30 --output build/moddex \
+            $(find build/classes -name '*.class')
+          ls -l build/moddex
+
+      - name: Decode original APK (smali only, resources untouched)
+        run: |
+          java -jar apktool.jar d -f -r -o build/decoded "$ORIG_APK"
+
+      - name: Patch Launcher.onCreate
+        run: |
+          python3 patch_launcher.py build/decoded
+          python3 patch_lang.py build/decoded
+
+      - name: Rebuild dex with apktool
+        run: |
+          java -jar apktool.jar b -o build/apktool_built.apk build/decoded
+
+      - name: Assemble APK (original files + patched dex + ModMenu dex)
+        run: |
+          python3 assemble.py "$ORIG_APK" build/apktool_built.apk \
+            build/moddex/classes.dex build/unsigned.apk
+
+      - name: Align
+        run: |
+          "$BT/zipalign" -f -P 16 4 build/unsigned.apk build/aligned.apk \
+            || "$BT/zipalign" -f -p 4 build/unsigned.apk build/aligned.apk
+          "$BT/zipalign" -c 4 build/aligned.apk && echo "alignment ok"
+
+      - name: Prepare signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          ALIAS="${KEY_ALIAS:-rxnyzv}"
+          PASS="${KEYSTORE_PASS:-rxnyzv123}"
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > build/ks.jks
+            echo "Pakai keystore dari secrets"
+          else
+            echo "::warning::Secret KEYSTORE_B64 belum diset, bikin key sementara. APK dari run berikutnya bakal beda tanda tangan (harus uninstall dulu). Lihat README."
+            keytool -genkeypair -keystore build/ks.jks -alias "$ALIAS" -keyalg RSA -keysize 2048 \
+              -validity 10000 -storepass "$PASS" -keypass "$PASS" -dname "CN=Rxnyzv Studio"
+          fi
+          echo "SIGN_ALIAS=$ALIAS" >> "$GITHUB_ENV"
+          echo "SIGN_PASS=$PASS" >> "$GITHUB_ENV"
+
+      - name: Sign
+        run: |
+          mkdir -p out
+          "$BT/apksigner" sign --ks build/ks.jks --ks-key-alias "$SIGN_ALIAS" \
+            --ks-pass "pass:$SIGN_PASS" --key-pass "pass:$SIGN_PASS" \
+            --out out/Octopath2-ModMenu.apk build/aligned.apk
+          "$BT/apksigner" verify --verbose out/Octopath2-ModMenu.apk
+
+      - name: Sanity check result
+        run: |
+          unzip -l out/Octopath2-ModMenu.apk | grep -E "classes|\.so|AndroidManifest|resources.arsc"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Octopath2-ModMenu-apk
+          path: out/Octopath2-ModMenu.apk

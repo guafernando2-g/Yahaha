@@ -281,6 +281,19 @@ public final class ModMenu {
         final LinearLayout list = new LinearLayout(a);
         list.setOrientation(LinearLayout.VERTICAL);
 
+        TextView lang = button(a, IdLang.isEnabled() ? "BAHASA: ID" : "LANGUAGE: EN", false);
+        lang.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View view) {
+                boolean saved = IdLang.setEnabled(!IdLang.isEnabled());
+                if (!saved) {
+                    android.widget.Toast.makeText(a, "Izin akses semua file belum aktif, pilihan bahasa hanya berlaku sementara.",
+                            android.widget.Toast.LENGTH_LONG).show();
+                }
+                d.dismiss();
+                a.recreate();
+            }
+        });
         TextView refresh = button(a, "REFRESH", false);
         refresh.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -298,6 +311,7 @@ public final class ModMenu {
         LinearLayout.LayoutParams bl = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         bl.leftMargin = dp(a, 10);
+        header.addView(lang, bl);
         header.addView(refresh, bl);
         header.addView(close, bl);
         root.addView(header, new LinearLayout.LayoutParams(
@@ -510,7 +524,7 @@ public final class ModMenu {
     }
 
     /** The folder the native game uses for config.txt, nx.log, mods/, ... */
-    private static File gameDir() {
+    static File gameDir() {
         File ext = Environment.getExternalStorageDirectory();
         String name = env("NX_GAME_NAME");
         File byName = new File(ext, name != null ? name : DEFAULT_GAME_DIR);
